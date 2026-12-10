@@ -3,8 +3,13 @@ import type {DB} from './db';
 import {z} from 'zod';
 import {randomUUID as id} from 'node:crypto';
 import {STAGES,roundForStage} from '../shared/pipeline';
+import type {ObjectStore} from './storage';
+import {resumeBody} from './resumes';
+import {assignmentConfigSchema,type AssignmentConfig} from '../shared/assignment';
+import {assignmentDueDate} from '../shared/assignment';
+import type {Mailer} from './mailer';
 const failure=(statusCode:number,message:string)=>Object.assign(new Error(message),{statusCode});
-export function hiringRoutes(app:FastifyInstance,db:DB,user:(req:any)=>Promise<any>,identity:(req:any)=>{sub:string;email:string}){
+export function hiringRoutes(app:FastifyInstance,db:DB,user:(req:any)=>Promise<any>,identity:(req:any)=>{sub:string;email:string},storage:ObjectStore,mailer:Mailer){
  async function staff(req:any,tx:DB=db){const u=(await tx.query("SELECT * FROM users WHERE auth_subject=$1 AND status='ACTIVE'",[identity(req).sub])).rows[0];if(!u)throw failure(403,'Active account required');if(u.account_type!=='EMPLOYER')throw failure(403,'Hiring team access required');const active=(await tx.query("SELECT id FROM organization_memberships WHERE user_id=$1 AND status='ACTIVE'",[u.id])).rows.length;if(!active)throw failure(403,'Approved manager account required');return u;}
  async function access(req:any,pid:string,tx:DB=db){
   const u=await staff(req,tx);const p=(await tx.query('SELECT * FROM positions WHERE id=$1',[pid])).rows[0];if(!p)throw failure(404,'Position not found');
@@ -12,7 +17,7 @@ export function hiringRoutes(app:FastifyInstance,db:DB,user:(req:any)=>Promise<a
   const rounds=(await tx.query('SELECT round FROM position_team_members WHERE position_id=$1 AND email=$2',[pid,identity(req).email.toLowerCase()])).rows.map(r=>r.round);
   if(!manager&&!rounds.length)throw failure(404,'Position not found');return {u,p,manager,rounds};
  }
- async function applicationAccess(req:any,aid:string,tx:DB=db){const a=(await tx.query('SELECT * FROM applications WHERE id=$1',[aid])).rows[0];if(!a)throw failure(404,'Application not found');const permission=await access(req,a.position_id,tx);return {...permission,a};}
+ async function applicationAccess(req:any,aid:string,tx:DB=db){const a=(await tx.query('SELECT a.*,u.email AS candidate_email FROM applications a JOIN users u ON u.id=a.candidate_id WHERE a.id=$1',[aid])).rows[0];if(!a)throw failure(404,'Application not found');const permission=await access(req,a.position_id,tx);return {...permission,a};}
  async function audit(tx:DB,req:any,action:string,entity:string,details:any){await tx.query('INSERT INTO audit_events(id,actor_subject,action,entity_id,details) VALUES($1,$2,$3,$4,$5)',[id(),identity(req).sub,action,entity,JSON.stringify(details)]);}
  app.get('/api/hiring/positions',async req=>{
   const u=await staff(req);
@@ -56,6 +61,7 @@ export function hiringRoutes(app:FastifyInstance,db:DB,user:(req:any)=>Promise<a
  });
  app.post('/api/hiring/applications/:id/stage',async req=>{
   const aid=z.uuid().parse((req.params as any).id);const input=z.object({stage:z.enum(['CLOSED',...STAGES.map(s=>s[0])]),version:z.number().int().positive(),reason:z.string().trim().min(3).max(1000)}).parse(req.body);
+  let outgoing:Parameters<Mailer['send']>[0]|null=null;
   await db.transaction(async tx=>{
    const {a,u,manager,rounds}=await applicationAccess(req,aid,tx);
    if(a.pipeline_version!==input.version)throw failure(409,'Candidate stage changed. Refresh before moving again.');
@@ -66,13 +72,36 @@ export function hiringRoutes(app:FastifyInstance,db:DB,user:(req:any)=>Promise<a
    if(!updated.rows.length)throw failure(409,'Candidate stage changed. Refresh before moving again.');
    await tx.query('INSERT INTO application_stage_history(id,application_id,actor_id,from_stage,to_stage,reason) VALUES($1,$2,$3,$4,$5,$6)',[id(),aid,u.id,a.pipeline_stage,input.stage,input.reason]);
    await audit(tx,req,'PIPELINE_STAGE_CHANGED',aid,{from:a.pipeline_stage,to:input.stage,reason:input.reason});
-  });return {ok:true};
+   // Moving a candidate into the assignment stage sends the covering email with the brief attached.
+   if(input.stage==='ASSIGNMENT_SENT'){
+    const position=(await tx.query('SELECT * FROM positions WHERE id=$1',[a.position_id])).rows[0];
+    const config=position.assignment_config?assignmentConfigSchema.parse(position.assignment_config):null;
+    if(!config)throw failure(409,'Define the assignment brief for this position before moving candidates into the assignment stage');
+    const dueAt=assignmentDueDate(new Date(),config.durationDays);
+    const invited=await tx.query('INSERT INTO assignment_invitations(id,application_id,position_id,sent_by,sent_to,subject,body,due_at,config_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (application_id) DO NOTHING RETURNING id',
+     [id(),aid,a.position_id,u.id,a.candidate_email,config.emailSubject,config.emailBody,dueAt,position.assignment_config_version]);
+    await tx.query('UPDATE applications SET assignment_due_at=$1, assignment_sent_at=COALESCE(assignment_sent_at,now()) WHERE id=$2',[dueAt,aid]);
+    if(invited.rows.length){
+     if(config.brief?.type==='LINK')outgoing={to:a.candidate_email,subject:config.emailSubject,body:`${config.emailBody}\n\nAssignment brief: ${config.brief.url}`};
+     else if(config.brief?.type==='FILE'){
+      const bytes=await storage.get(config.brief.objectKey);
+      if(!bytes)throw failure(409,'The uploaded assignment brief is missing. Upload it again before sending.');
+      outgoing={to:a.candidate_email,subject:config.emailSubject,body:config.emailBody,attachment:{filename:config.brief.filename,content:bytes,contentType:'application/pdf'}};
+     }
+     else outgoing={to:a.candidate_email,subject:config.emailSubject,body:config.emailBody,attachment:{filename:config.attachmentName??'assignment.txt',content:Buffer.from(config.problemStatement??'','utf8'),contentType:'text/plain'}};
+    }
+   }
+  });
+  // Sent only after the stage change committed, so a failed move never emails the candidate.
+  if(outgoing)await mailer.send(outgoing).then(()=>{},e=>console.error('Assignment email failed:',e));
+  return {ok:true};
  });
  app.get('/api/hiring/applications/:id/resume',async(req,reply)=>{
   const aid=z.uuid().parse((req.params as any).id);const {a}=await applicationAccess(req,aid);const source=z.enum(['submitted','latest']).default('submitted').parse((req.query as any).source);
   const rid=source==='submitted'?a.profile_snapshot.resume_id:(await db.query('SELECT resume_id FROM candidate_profiles WHERE user_id=$1',[a.candidate_id])).rows[0]?.resume_id;
   if(!rid)throw failure(404,source==='submitted'?'No resume was attached when this application was submitted':'The candidate has not uploaded a resume');
-  const resume=(await db.query('SELECT content_base64 FROM candidate_resumes WHERE id=$1 AND candidate_id=$2',[rid,a.candidate_id])).rows[0];if(!resume)throw failure(404,'Resume not found');
-  return reply.header('Content-Type','application/pdf').header('Content-Disposition','attachment; filename=resume.pdf').header('Cache-Control','no-store').header('X-Content-Type-Options','nosniff').send(Buffer.from(resume.content_base64,'base64'));
+  const resume=(await db.query('SELECT object_key,content_base64 FROM candidate_resumes WHERE id=$1 AND candidate_id=$2',[rid,a.candidate_id])).rows[0];if(!resume)throw failure(404,'Resume not found');
+  const bytes=await resumeBody(storage,resume);if(!bytes)throw failure(404,'Resume not found');
+  return reply.header('Content-Type','application/pdf').header('Content-Disposition','attachment; filename=resume.pdf').header('Cache-Control','no-store').header('X-Content-Type-Options','nosniff').send(bytes);
  });
 }

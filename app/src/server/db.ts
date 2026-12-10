@@ -22,7 +22,7 @@ export async function database(url?:string, path?:string):Promise<DB> {
 }
 export async function migrate(db:DB){
  await db.query('CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz DEFAULT now())');
- for(const [version,file] of [['001','001_foundation.sql'],['002','002_position_profile.sql'],['003','003_eligibility.sql'],['004','004_hiring_workspace.sql']]) await db.transaction(async tx=>{
+ for(const [version,file] of [['001','001_foundation.sql'],['002','002_position_profile.sql'],['003','003_eligibility.sql'],['004','004_hiring_workspace.sql'],['005','005_resume_objects.sql'],['006','006_assignments.sql']]) await db.transaction(async tx=>{
   const found=await tx.query('SELECT version FROM schema_migrations WHERE version=$1',[version]);
   if(found.rows.length)return;
   const sql=await readFile(new URL(`../../migrations/${file}`,import.meta.url),'utf8');

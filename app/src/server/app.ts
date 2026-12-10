@@ -5,9 +5,13 @@ import { z } from 'zod';
 import { eligibilitySchema,evaluateEligibility,publicQuestions } from '../shared/eligibility.js';
 import type { DB } from './db.js';
 import type { Auth, Identity } from './auth.js';
+import { objectStore,type ObjectStore } from './storage.js';
+import { resumeObjectKey,resumeDigest,resumeBody } from './resumes.js';
+import { createMailer } from './mailer.js';
+import { assignmentConfigSchema } from '../shared/assignment.js';
 const phoneSchema=z.string().trim().regex(/^[+\d ()-]{7,25}$/, 'Enter a valid phone number');
 const error=(statusCode:number,message:string)=>Object.assign(new Error(message),{statusCode});
-export function createApp(db:DB,authenticate:Auth,authConfig={mode:process.env.AUTH_MODE??'demo',region:process.env.AWS_REGION??'ap-south-1',clientId:process.env.COGNITO_CLIENT_ID,configured:!!process.env.COGNITO_CLIENT_ID}){
+export function createApp(db:DB,authenticate:Auth,authConfig={mode:process.env.AUTH_MODE??'demo',region:process.env.AWS_REGION??'ap-south-1',clientId:process.env.COGNITO_CLIENT_ID,configured:!!process.env.COGNITO_CLIENT_ID},storage:ObjectStore=objectStore(process.env),mailer:ReturnType<typeof createMailer>=createMailer(process.env)){
  const app=Fastify({logger:false,bodyLimit:128*1024});
  const identities=new WeakMap<object,Identity>();
  app.addHook('onRequest',async(req)=>{
@@ -52,17 +56,24 @@ export function createApp(db:DB,authenticate:Auth,authConfig={mode:process.env.A
   const input=z.object({filename:z.string().min(1).max(200).regex(/\.pdf$/i),content:z.string().max(6990508).regex(/^[A-Za-z0-9+/]*={0,2}$/)}).parse(req.body);
   const bytes=Buffer.from(input.content,'base64');
   if(bytes.length>5242880||bytes.length<5||bytes.subarray(0,5).toString()!=='%PDF-')throw error(400,'Upload a PDF resume up to 5 MB');
-  const rid=id();await db.transaction(async tx=>{
-   await tx.query('INSERT INTO candidate_resumes(id,candidate_id,filename,content_base64,size_bytes) VALUES($1,$2,$3,$4,$5)',[rid,u.id,input.filename,input.content,bytes.length]);
-   await tx.query('UPDATE candidate_profiles SET resume_id=$1,updated_at=now() WHERE user_id=$2',[rid,u.id]);
-   await audit(tx,req,'RESUME_UPLOADED',rid);
-  });return reply.code(201).send({id:rid,filename:input.filename});
+  const rid=id();const objectKey=resumeObjectKey(u.id,rid);
+  await storage.put(objectKey,bytes,'application/pdf');
+  try{
+   await db.transaction(async tx=>{
+    await tx.query('INSERT INTO candidate_resumes(id,candidate_id,filename,object_key,sha256,size_bytes) VALUES($1,$2,$3,$4,$5,$6)',[rid,u.id,input.filename,objectKey,resumeDigest(bytes),bytes.length]);
+    await tx.query('UPDATE candidate_profiles SET resume_id=$1,updated_at=now() WHERE user_id=$2',[rid,u.id]);
+    await audit(tx,req,'RESUME_UPLOADED',rid);
+   });
+  }catch(e){await storage.delete(objectKey);throw e;}
+  return reply.code(201).send({id:rid,filename:input.filename});
  });
  app.get('/api/candidate/resume/:id',async(req,reply)=>{
   const u=await user(req);const rid=z.uuid().parse((req.params as any).id);
-  const resume=(await db.query('SELECT * FROM candidate_resumes WHERE id=$1 AND candidate_id=$2',[rid,u.id])).rows[0];
+  const resume=(await db.query('SELECT object_key,content_base64 FROM candidate_resumes WHERE id=$1 AND candidate_id=$2',[rid,u.id])).rows[0];
   if(!resume)throw error(404,'Resume not found');
-  return reply.header('Content-Type','application/pdf').header('Content-Disposition',"attachment; filename=resume.pdf").header('X-Content-Type-Options','nosniff').header('Cache-Control','no-store').send(Buffer.from(resume.content_base64,'base64'));
+  const bytes=await resumeBody(storage,resume);
+  if(!bytes)throw error(404,'Resume not found');
+  return reply.header('Content-Type','application/pdf').header('Content-Disposition',"attachment; filename=resume.pdf").header('X-Content-Type-Options','nosniff').header('Cache-Control','no-store').send(bytes);
  });
  app.get('/api/auth/config',async()=>authConfig);
  app.get('/api/health' ,async()=>({ok:true}));
@@ -104,6 +115,52 @@ export function createApp(db:DB,authenticate:Auth,authConfig={mode:process.env.A
  app.post('/api/employer/positions',async(req,reply)=>{
   const {u,m}=await member(req);const input=z.object({title:z.string().trim().min(3).max(200),description:z.string().trim().min(20).max(20000),location:z.string().trim().min(2).max(200),compensationAmount:z.number().finite().min(0).max(999999999999).nullable().optional(),compensationPeriod:z.enum(['YEARLY','MONTHLY']).default('YEARLY'),currency:z.enum(['INR','USD','EUR','GBP']).default('INR'),equityPercentage:z.number().finite().min(0).max(100).nullable().optional(),skills:z.array(z.string().trim().min(1).max(80)).max(50).default([])}).parse(req.body);const pid=id();
   await db.transaction(async tx=>{await tx.query("INSERT INTO positions(id,organization_id,title,description,location,status,created_by,compensation_amount,compensation_period,currency,equity_percentage,skills) VALUES($1,$2,$3,$4,$5,'DRAFT',$6,$7,$8,$9,$10,$11)",[pid,m.organization_id,input.title,input.description,input.location,u.id,input.compensationAmount??null,input.compensationPeriod,input.currency,input.equityPercentage??null,JSON.stringify([...new Set(input.skills)])]);await audit(tx,req,'POSITION_CREATED',pid);});return reply.code(201).send({id:pid});
+ });
+ app.post('/api/employer/assignment-brief',{bodyLimit:8*1024*1024},async(req,reply)=>{
+  const {m}=await member(req);
+  const input=z.object({filename:z.string().trim().min(1).max(200),content:z.string().max(7000000)}).parse(req.body);
+  if(!/\.pdf$/i.test(input.filename))throw error(400,'Upload the assignment brief as a PDF');
+  const bytes=Buffer.from(input.content,'base64');
+  if(bytes.length>5242880||bytes.length<5||bytes.subarray(0,5).toString()!=='%PDF-')throw error(400,'Upload the assignment brief as a PDF up to 5 MB');
+  const objectKey=`assignment-briefs/${m.organization_id}/${id()}.pdf`;
+  await storage.put(objectKey,bytes,'application/pdf');
+  await audit(db,req,'ASSIGNMENT_BRIEF_UPLOADED',m.organization_id,{objectKey,sizeBytes:bytes.length});
+  return reply.code(201).send({type:'FILE',objectKey,filename:input.filename,sizeBytes:bytes.length});
+ });
+ app.put('/api/employer/positions/:id/assignment',async req=>{
+  const {m}=await member(req);const pid=z.uuid().parse((req.params as any).id);
+  const input=assignmentConfigSchema.parse(req.body);
+  if(input.brief?.type==='FILE'&&!input.brief.objectKey.startsWith(`assignment-briefs/${m.organization_id}/`))throw error(400,'Upload the assignment brief before saving');
+  await db.transaction(async tx=>{
+   const p=(await tx.query('SELECT * FROM positions WHERE id=$1 AND organization_id=$2 FOR UPDATE',[pid,m.organization_id])).rows[0];
+   if(!p)throw error(404,'Position not found');
+   if(p.status!=='DRAFT')throw error(409,'The assignment brief is locked after publication. Create a new position to change it.');
+   await tx.query('UPDATE positions SET assignment_config=$1,assignment_config_version=assignment_config_version+1 WHERE id=$2',[JSON.stringify(input),pid]);
+   await audit(tx,req,'ASSIGNMENT_CONFIGURED',pid);
+  });
+  const p=(await db.query('SELECT assignment_config_version FROM positions WHERE id=$1',[pid])).rows[0];
+  return {version:p.assignment_config_version};
+ });
+ app.put('/api/employer/applications/:id/assignment-score',async req=>{
+  const aid=z.uuid().parse((req.params as any).id);
+  const input=z.object({scores:z.array(z.object({title:z.string(),score:z.number().int().min(0).max(10)})).min(1),notes:z.string().trim().max(4000).default('')}).parse(req.body);
+  const u=await user(req);
+  const a=(await db.query('SELECT a.*,p.organization_id,p.assignment_config,p.id AS position_id FROM applications a JOIN positions p ON p.id=a.position_id WHERE a.id=$1',[aid])).rows[0];
+  if(!a)throw error(404,'Application not found');
+  const membership=(await db.query("SELECT role FROM organization_memberships WHERE organization_id=$1 AND user_id=$2 AND status='ACTIVE'",[a.organization_id,u.id])).rows[0];
+  if(!membership)throw error(403,'Hiring manager access required');
+  if(a.pipeline_stage!=='ASSIGNMENT_RECEIVED')throw error(409,'Score the submission after the candidate submits the assignment');
+  const config=assignmentConfigSchema.parse(a.assignment_config);
+  const rubricTitles=config.rubric.map(c=>c.title);
+  if(input.scores.length!==rubricTitles.length||input.scores.some(s=>!rubricTitles.includes(s.title)))throw error(400,`Score every rubric criterion exactly once: ${rubricTitles.join(', ')}`);
+  const scores=rubricTitles.map(title=>({title,score:input.scores.find(s=>s.title===title)!.score}));
+  await db.transaction(async tx=>{
+   const updated=await tx.query("UPDATE applications SET assignment_score=$1, pipeline_stage='INTERVIEW_1', pipeline_version=pipeline_version+1 WHERE id=$2 AND pipeline_stage='ASSIGNMENT_RECEIVED' RETURNING id",[JSON.stringify({...input,scores}),aid]);
+   if(!updated.rows.length)throw error(409,'Candidate stage changed. Refresh before scoring again.');
+   await tx.query('INSERT INTO application_stage_history(id,application_id,actor_id,from_stage,to_stage,reason) VALUES($1,$2,$3,$4,$5,$6)',[id(),aid,u.id,'ASSIGNMENT_RECEIVED','INTERVIEW_1','Assignment scored']);
+   await audit(tx,req,'ASSIGNMENT_SCORED',aid,{scores});
+  });
+  return {ok:true};
  });
  app.post('/api/employer/positions/:id/eligibility',async req=>{
   const {m}=await member(req);const pid=z.uuid().parse((req.params as any).id);
@@ -153,8 +210,48 @@ export function createApp(db:DB,authenticate:Auth,authConfig={mode:process.env.A
    await tx.query('INSERT INTO outbox_events(id,event_type,aggregate_id,payload) VALUES($1,$2,$3,$4)',[id(),'APPLICATION_SUBMITTED',aid,JSON.stringify({positionId:pid,status:result.status})]);
   });return reply.code(alreadyApplied?200:201).send({id:submittedId,alreadyApplied});
  });
- app.get('/api/applications',async req=>{const u=await user(req);return (await db.query("SELECT a.id,a.position_id,CASE WHEN a.status='REJECTED' THEN 'CLOSED' WHEN a.pipeline_stage='HIRED' THEN 'HIRED' WHEN a.pipeline_stage IN ('INTERVIEW_1','INTERVIEW_2','INTERVIEW_3') THEN 'INTERVIEW' WHEN a.pipeline_stage IN ('ASSIGNMENT_SENT','ASSIGNMENT_RECEIVED') THEN 'ASSESSMENT' WHEN a.pipeline_stage IN ('HR_ROUND','SHORTLISTED_FOR_HIRE') THEN 'FINAL_REVIEW' WHEN a.status IN ('ELIGIBILITY_PASS','ELIGIBILITY_REVIEW','IN_PIPELINE') THEN 'UNDER_REVIEW' ELSE 'APPLIED' END AS status,a.submitted_at,p.title,o.name AS company_name FROM applications a JOIN positions p ON p.id=a.position_id JOIN organizations o ON o.id=p.organization_id WHERE a.candidate_id=$1 ORDER BY a.submitted_at DESC",[u.id])).rows;});
- app.get('/api/employer/applications',async req=>{const {m}=await member(req);return (await db.query('SELECT a.id,a.status,a.submitted_at,a.profile_snapshot,a.eligibility_result,a.eligibility_answers,a.eligibility_version,p.title FROM applications a JOIN positions p ON p.id=a.position_id WHERE p.organization_id=$1 ORDER BY a.submitted_at DESC',[m.organization_id])).rows;});
- hiringRoutes(app,db,user,identity);
+ app.get('/api/applications',async req=>{const u=await user(req);return (await db.query(`SELECT a.id,a.position_id,a.assignment_due_at,a.assignment_submission_url,a.assignment_submitted_at,
+  CASE WHEN a.status='REJECTED' THEN 'CLOSED' WHEN a.pipeline_stage='HIRED' THEN 'HIRED' WHEN a.pipeline_stage IN ('INTERVIEW_1','INTERVIEW_2','INTERVIEW_3') THEN 'INTERVIEW' WHEN a.pipeline_stage IN ('ASSIGNMENT_SENT','ASSIGNMENT_RECEIVED') THEN 'ASSESSMENT' WHEN a.pipeline_stage IN ('HR_ROUND','SHORTLISTED_FOR_HIRE') THEN 'FINAL_REVIEW' WHEN a.status IN ('ELIGIBILITY_PASS','ELIGIBILITY_REVIEW','IN_PIPELINE') THEN 'UNDER_REVIEW' ELSE 'APPLIED' END AS status,
+  a.submitted_at,p.title,o.name AS company_name,
+  (SELECT json_build_object('subject',i.subject,'body',i.body,'due_at',i.due_at) FROM assignment_invitations i WHERE i.application_id=a.id) AS assignment,
+  CASE WHEN p.assignment_config->'brief' IS NULL THEN NULL WHEN p.assignment_config->'brief'->>'type'='LINK' THEN json_build_object('type','LINK','url',p.assignment_config->'brief'->>'url') ELSE json_build_object('type','FILE','filename',p.assignment_config->'brief'->>'filename') END AS assignment_brief
+  FROM applications a JOIN positions p ON p.id=a.position_id JOIN organizations o ON o.id=p.organization_id WHERE a.candidate_id=$1 ORDER BY a.submitted_at DESC`,[u.id])).rows;});
+ app.get('/api/applications/:id/assignment-brief',async(req,reply)=>{
+  const u=await user(req);const aid=z.uuid().parse((req.params as any).id);
+  const row=(await db.query('SELECT p.assignment_config FROM applications a JOIN positions p ON p.id=a.position_id WHERE a.id=$1 AND a.candidate_id=$2',[aid,u.id])).rows[0];
+  if(!row)throw error(404,'Application not found');
+  return sendBrief(reply,row.assignment_config);
+ });
+ app.get('/api/employer/positions/:id/assignment-brief',async(req,reply)=>{
+  const {m}=await member(req);const pid=z.uuid().parse((req.params as any).id);
+  const row=(await db.query('SELECT assignment_config FROM positions WHERE id=$1 AND organization_id=$2',[pid,m.organization_id])).rows[0];
+  if(!row)throw error(404,'Position not found');
+  return sendBrief(reply,row.assignment_config);
+ });
+ async function sendBrief(reply:any,raw:unknown){
+  const config=raw?assignmentConfigSchema.parse(raw):null;
+  if(config?.brief?.type!=='FILE')throw error(404,'This position has no uploaded brief');
+  const bytes=await storage.get(config.brief.objectKey);
+  if(!bytes)throw error(404,'The brief file is missing');
+  return reply.header('Content-Type','application/pdf').header('Content-Disposition','attachment; filename="assignment-brief.pdf"').header('Cache-Control','no-store').header('X-Content-Type-Options','nosniff').send(bytes);
+ }
+ app.put('/api/applications/:id/submission',async req=>{
+  const u=await user(req);if(u.account_type!=='CANDIDATE')throw error(403,'Candidate account required');
+  const aid=z.uuid().parse((req.params as any).id);
+  const input=z.object({submissionUrl:z.string().trim().url().max(2000)}).parse(req.body);
+  const a=(await db.query("SELECT * FROM applications WHERE id=$1 AND candidate_id=$2",[aid,u.id])).rows[0];
+  if(!a)throw error(404,'Application not found');
+  if(a.pipeline_stage!=='ASSIGNMENT_SENT')throw error(409,'This application is not waiting on an assignment submission');
+  if(a.assignment_due_at&&new Date(a.assignment_due_at).getTime()<Date.now())throw error(409,'The assignment deadline has passed. Contact the hiring team.');
+  await db.transaction(async tx=>{
+   const updated=await tx.query("UPDATE applications SET assignment_submission_url=$1,assignment_submitted_at=now(),pipeline_stage='ASSIGNMENT_RECEIVED',pipeline_version=pipeline_version+1 WHERE id=$2 AND pipeline_stage='ASSIGNMENT_SENT' RETURNING id",[input.submissionUrl,aid]);
+   if(!updated.rows.length)throw error(409,'This application is not waiting on an assignment submission');
+   await tx.query('INSERT INTO application_stage_history(id,application_id,actor_id,from_stage,to_stage,reason) VALUES($1,$2,$3,$4,$5,$6)',[id(),aid,u.id,'ASSIGNMENT_SENT','ASSIGNMENT_RECEIVED','Assignment submitted']);
+   await audit(tx,req,'ASSIGNMENT_SUBMITTED',aid,{submissionUrl:input.submissionUrl});
+  });
+  return {ok:true};
+ });
+ app.get('/api/employer/applications',async req=>{const {m}=await member(req);return (await db.query('SELECT a.id,a.status,a.submitted_at,a.profile_snapshot,a.eligibility_result,a.eligibility_answers,a.eligibility_version,a.pipeline_stage,a.assignment_due_at,a.assignment_submission_url,a.assignment_submitted_at,a.assignment_score,p.title,p.assignment_config FROM applications a JOIN positions p ON p.id=a.position_id WHERE p.organization_id=$1 ORDER BY a.submitted_at DESC',[m.organization_id])).rows;});
+ hiringRoutes(app,db,user,identity,storage,mailer);
  return app;
 }
