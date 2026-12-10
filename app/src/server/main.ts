@@ -1,0 +1,13 @@
+import { database,migrate } from './db.js';
+import { createAuth } from './auth.js';
+import { createApp } from './app.js';
+import { mkdir } from 'node:fs/promises';
+const auth=createAuth(process.env);
+if(process.env.AUTH_MODE==='cognito'&&!process.env.DATABASE_URL)throw new Error('DATABASE_URL required outside demo mode');
+await mkdir('.local',{recursive:true});
+const db=await database(process.env.DATABASE_URL,'.local/database');
+await migrate(db);
+const app=createApp(db,auth);
+await app.listen({port:Number(process.env.PORT??3002),host:process.env.AUTH_MODE==='demo'?'127.0.0.1':'0.0.0.0'});
+console.log('Hiring API ready. Authentication mode:',process.env.AUTH_MODE);
+for(const signal of ['SIGTERM','SIGINT'])process.on(signal,async()=>{await app.close();await db.close();process.exit(0);});
