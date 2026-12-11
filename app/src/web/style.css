@@ -20,3 +20,61 @@ fieldset.brief-picker input[type=file]{padding:10px 12px;background:#fff;border:
 .brief-picker small{display:block;margin-top:6px}
 .link-button{background:none;border:0;padding:0;margin:0;color:#245b45;font:inherit;font-weight:600;text-decoration:underline;cursor:pointer}
 @media(max-width:800px){fieldset.brief-picker{grid-template-columns:1fr}}
+.journey-editor{margin:20px 0 26px}
+.journey-editor .journey-hint{font-size:12px;color:#5c6d61;margin-bottom:16px}
+.journey-steps{list-style:none;padding:0;margin:0;display:grid;gap:14px}
+.journey-step{display:grid;grid-template-columns:28px 1fr;gap:12px 14px;background:#fff;border:1px solid #dfe6da;border-radius:12px;padding:16px 18px}
+.journey-index{display:grid;place-items:center;width:26px;height:26px;border-radius:50%;background:#e8efdf;color:#41613f;font-size:12px;font-weight:700}
+.journey-step-main{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}
+.journey-step-main label{margin:0}
+.journey-step-members,.journey-step-assignment,.journey-step-actions{grid-column:1/-1}
+.journey-step-members-title{margin:0 0 8px;font-size:12px;font-weight:600;color:#245b45}
+.member-choices{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 10px}
+.journey-invite{display:flex;gap:10px;align-items:flex-end;max-width:420px;margin:10px 0}
+.journey-invite label{flex:1;min-width:0;margin:0}
+.journey-invite input{width:100%;min-width:0}
+.journey-invite button{margin-bottom:0;flex:none}
+.member-chip{display:inline-flex;align-items:center;gap:6px;background:#f1f4ee;border-radius:999px;padding:4px 10px;margin:4px 6px 0 0;font-size:12px;max-width:100%;overflow-wrap:anywhere}
+.member-choices .checkbox-row{display:flex;align-items:flex-start;gap:10px;min-width:0;max-width:100%}
+.member-choices .checkbox-row input{flex:none;margin-top:3px}
+.member-choices .checkbox-row .member-name{min-width:0;overflow-wrap:anywhere;line-height:1.4;font-weight:600}
+.member-chip button{background:none;border:0;color:#7a8972;padding:0 2px;margin:0;font-size:14px;line-height:1}
+.journey-step-actions{display:flex;flex-wrap:wrap;gap:8px}
+.journey-step-actions button{margin-bottom:0}
+.journey-add{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin-top:16px}
+.journey-add label{margin:0}
+.journey-add button{margin-bottom:0}
+.journey-locked{font-size:11px;color:#7a8972}
+
+.assignment-picker-row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
+.assignment-picker-row label{flex:1;min-width:200px;margin:0}
+.assignment-picker-row button{margin-bottom:0}
+.assignment-picker small{display:block;margin-top:8px}
+
+.sheet-backdrop{position:fixed;inset:0;background:#152f2460;z-index:60;display:flex;justify-content:flex-end;align-items:flex-end}
+.assignment-sheet{background:#fbfdf8;width:min(760px,100%);max-height:92vh;overflow:auto;padding:26px;border-radius:16px 16px 0 0;box-shadow:0 -14px 40px #152f2433}
+.assignment-sheet .section-heading{margin-top:0}
+.assignment-sheet .section-heading h3{margin:0}
+.sheet-actions{display:flex;justify-content:flex-end;gap:12px;grid-column:1/-1;margin-top:8px}
+.sheet-actions button{margin-bottom:0}
+
+@media(min-width:800px){.sheet-backdrop{align-items:center;justify-content:center;padding:24px}.assignment-sheet{border-radius:16px}}
+@media(max-width:800px){
+ .journey-step{grid-template-columns:22px 1fr;padding:14px}
+ .journey-step-main{grid-template-columns:1fr}
+ .journey-step-main label{min-width:0}
+ .journey-step-main input,.journey-step-main select{min-width:0;width:100%}
+ .journey-invite{flex-direction:column;align-items:stretch;max-width:none}
+ .journey-invite button{width:100%}
+ .member-choices{flex-direction:column}
+ .member-choices .checkbox-row{align-items:flex-start}
+ .assignment-picker-row button{width:100%}
+ .assignment-sheet{padding:18px}
+ .sheet-actions{flex-direction:column-reverse}
+ .sheet-actions button{width:100%}
+}
+.crash-screen{min-height:100vh;display:grid;place-items:center;background:#f6f8f2;padding:28px}
+.crash-screen main{max-width:520px;background:#fff;border:1px solid #dfe6da;border-radius:14px;padding:28px}
+.crash-screen h1{margin:0 0 12px;font-size:22px;color:#1d3b2f}
+.crash-screen p{margin:0 0 14px;color:#42564a;line-height:1.5}
+.crash-screen button{justify-self:start}

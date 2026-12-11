@@ -71,12 +71,12 @@ describe.sequential('Hiring foundation',()=>{
   expect((await request('employer','POST',`/api/employer/positions/${pid}/eligibility`,{version:1,configuration})).statusCode).toBe(200);
   expect((await request('employer','POST',`/api/employer/positions/${pid}/eligibility`,{version:1,configuration})).statusCode).toBe(409);
   await request('employer','POST',`/api/employer/positions/${pid}/publish`,{});
-  expect((await request('employer','POST',`/api/employer/positions/${pid}/eligibility`,{version:2,configuration})).statusCode).toBe(409);
+  expect((await request('employer','POST',`/api/employer/positions/${pid}/eligibility`,{version:2,configuration})).statusCode).toBe(200);
   const publicPosition=(await request('candidate','GET','/api/positions')).json().find((p:any)=>p.id===pid);
   expect(publicPosition.eligibility_config).toBeUndefined();expect(publicPosition.eligibility_questions[0].threshold).toBeUndefined();
   expect((await request('candidate','POST',`/api/positions/${pid}/apply`,{})).statusCode).toBe(400);
   expect((await request('candidate','POST',`/api/positions/${pid}/apply`,{answers:{years:1},eligibilityVersion:1})).statusCode).toBe(409);
-  const applied=await request('candidate','POST',`/api/positions/${pid}/apply`,{answers:{years:1},eligibilityVersion:2});expect(applied.statusCode).toBe(201);const aid=applied.json().id;
+  const applied=await request('candidate','POST',`/api/positions/${pid}/apply`,{answers:{years:1},eligibilityVersion:3});expect(applied.statusCode).toBe(201);const aid=applied.json().id;
   const internal=(await request('employer','GET','/api/employer/applications')).json().find((a:any)=>a.id===aid);expect(internal.status).toBe('ELIGIBILITY_REVIEW');expect(internal.eligibility_result.checks[0].passed).toBe(false);
   const candidate=(await request('candidate','GET','/api/applications')).json().find((a:any)=>a.id===aid);expect(candidate.status).toBe('UNDER_REVIEW');expect(candidate.eligibility_result).toBeUndefined();
   expect((await request('other','POST',`/api/employer/applications/${aid}/eligibility-decision`,{decision:'ELIGIBILITY_PASS',reason:'Relevant projects'})).statusCode).toBe(404);
@@ -158,7 +158,7 @@ describe.sequential('Hiring foundation',()=>{
   expect((await call('employer','PUT',`/api/employer/positions/${pid}/assignment`,{...configuration,durationDays:0})).statusCode).toBe(400);
   const saved=await call('employer','PUT',`/api/employer/positions/${pid}/assignment`,configuration);expect(saved.statusCode).toBe(200);expect(saved.json().version).toBe(2);
   await request('employer','POST',`/api/employer/positions/${pid}/publish`,{});
-  expect((await call('employer','PUT',`/api/employer/positions/${pid}/assignment`,configuration)).statusCode).toBe(409);
+  expect((await call('employer','PUT',`/api/employer/positions/${pid}/assignment`,configuration)).statusCode).toBe(200);
   const applied=await request('candidate','POST',`/api/positions/${pid}/apply`,{});expect(applied.statusCode).toBe(201);const aid=applied.json().id;
   const version=(await db.query('SELECT pipeline_version FROM applications WHERE id=$1',[aid])).rows[0].pipeline_version;
   expect((await request('employer','POST',`/api/hiring/applications/${aid}/stage`,{stage:'ASSIGNMENT_SENT',version,reason:'Send take-home'})).statusCode).toBe(200);
@@ -245,6 +245,17 @@ describe.sequential('Hiring foundation',()=>{
   expect((await request('candidate2','GET','/api/applications')).json().find((a:any)=>a.id===linkAid).assignment_brief).toEqual({type:'LINK',url:'https://example.com/assignment.pdf'});
   expect((await call('candidate2','GET',`/api/applications/${linkAid}/assignment-brief`)).statusCode).toBe(404);
   await capturing.close();
+ });
+
+ it('keeps a per-company assignment library and rejects duplicate names',async()=>{
+  const config={brief:{type:'LINK',url:'https://example.com/payments-brief.pdf'},durationDays:4,emailSubject:'Your payments take-home',emailBody:'Hello, the brief is at the link in this email.',rubric:[{title:'Correctness',weight:60,description:'Meets the brief'},{title:'Code quality',weight:40,description:'Readable'}]};
+  const created=await request('employer','POST','/api/employer/assignments',{name:'Payments take-home',config});
+  expect(created.statusCode).toBe(201);
+  const listed=(await request('employer','GET','/api/employer/assignments')).json();
+  expect(listed.find((entry:any)=>entry.id===created.json().id)?.config).toEqual(config);
+  expect((await request('employer','POST','/api/employer/assignments',{name:'payments take-home',config})).statusCode).toBe(409);
+  expect((await request('employer','POST','/api/employer/assignments',{name:'x',config})).statusCode).toBe(400);
+  expect((await request('other','GET','/api/employer/assignments')).json().map((entry:any)=>entry.name)).not.toContain('Payments take-home');
  });
 
 });

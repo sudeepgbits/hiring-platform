@@ -2,7 +2,8 @@ import type {FastifyInstance} from 'fastify';
 import type {DB} from './db';
 import {z} from 'zod';
 import {randomUUID as id} from 'node:crypto';
-import {STAGES,roundForStage} from '../shared/pipeline';
+import {columnsFor,nextStage,columnFor} from '../shared/journey';
+import {loadJourney} from './journey';
 import type {ObjectStore} from './storage';
 import {resumeBody} from './resumes';
 import {assignmentConfigSchema,type AssignmentConfig} from '../shared/assignment';
@@ -14,8 +15,8 @@ export function hiringRoutes(app:FastifyInstance,db:DB,user:(req:any)=>Promise<a
  async function access(req:any,pid:string,tx:DB=db){
   const u=await staff(req,tx);const p=(await tx.query('SELECT * FROM positions WHERE id=$1',[pid])).rows[0];if(!p)throw failure(404,'Position not found');
   const manager=(await tx.query("SELECT id FROM organization_memberships WHERE user_id=$1 AND organization_id=$2 AND status='ACTIVE'",[u.id,p.organization_id])).rows.length>0;
-  const rounds=(await tx.query('SELECT round FROM position_team_members WHERE position_id=$1 AND email=$2',[pid,identity(req).email.toLowerCase()])).rows.map(r=>r.round);
-  if(!manager&&!rounds.length)throw failure(404,'Position not found');return {u,p,manager,rounds};
+  const rounds=(await tx.query('SELECT step_id AS round FROM position_step_members WHERE position_id=$1 AND email=$2',[pid,identity(req).email.toLowerCase()])).rows.map((r:any)=>r.round);
+  if(!manager&&!rounds.length)throw failure(404,'Position not found');const steps=await loadJourney(tx,pid);return {u,p,manager,rounds,steps,journey:columnsFor(steps)};
  }
  async function applicationAccess(req:any,aid:string,tx:DB=db){const a=(await tx.query('SELECT a.*,u.email AS candidate_email FROM applications a JOIN users u ON u.id=a.candidate_id WHERE a.id=$1',[aid])).rows[0];if(!a)throw failure(404,'Application not found');const permission=await access(req,a.position_id,tx);return {...permission,a};}
  async function audit(tx:DB,req:any,action:string,entity:string,details:any){await tx.query('INSERT INTO audit_events(id,actor_subject,action,entity_id,details) VALUES($1,$2,$3,$4,$5)',[id(),identity(req).sub,action,entity,JSON.stringify(details)]);}
@@ -27,24 +28,28 @@ export function hiringRoutes(app:FastifyInstance,db:DB,user:(req:any)=>Promise<a
    (SELECT count(*)::integer FROM applications a WHERE a.position_id=p.id AND a.pipeline_stage='NEEDS_REVIEW') AS review_count
    FROM positions p JOIN organizations o ON o.id=p.organization_id WHERE
    EXISTS(SELECT 1 FROM organization_memberships m WHERE m.organization_id=p.organization_id AND m.user_id=$1 AND m.status='ACTIVE')
-   OR EXISTS(SELECT 1 FROM position_team_members t WHERE t.position_id=p.id AND t.email=$2) ORDER BY p.created_at DESC`,[u.id,identity(req).email.toLowerCase()])).rows;
+   OR EXISTS(SELECT 1 FROM position_step_members t WHERE t.position_id=p.id AND t.email=$2) ORDER BY p.created_at DESC`,[u.id,identity(req).email.toLowerCase()])).rows;
  });
  app.get('/api/hiring/positions/:id',async req=>{
-  const pid=z.uuid().parse((req.params as any).id);const {p,manager,rounds}=await access(req,pid);
+  const pid=z.uuid().parse((req.params as any).id);const {p,manager,rounds,steps,journey}=await access(req,pid);
   const candidates=(await db.query('SELECT id,status,pipeline_stage,pipeline_version,profile_snapshot,submitted_at,eligibility_result FROM applications WHERE position_id=$1 ORDER BY submitted_at DESC',[pid])).rows;
-  const team=(await db.query(`SELECT t.*,u.display_name,
-   EXISTS(SELECT 1 FROM users x JOIN organization_memberships m ON m.user_id=x.id WHERE lower(x.email)=t.email AND x.status='ACTIVE' AND x.account_type='EMPLOYER' AND m.status='ACTIVE') AS account_ready
-   FROM position_team_members t LEFT JOIN users u ON lower(u.email)=t.email WHERE t.position_id=$1 ORDER BY t.created_at`,[pid])).rows;
-  return {position:p,canManage:manager,assignedRounds:rounds,candidates,team};
+  const team=steps.flatMap(step=>step.members.map(m=>({...m,step_id:step.id,step_title:step.title,step_kind:step.kind,round:journey.find(c=>c.stepId===step.id)?.stage??null})));
+  return {position:p,canManage:manager,assignedRounds:rounds,assignedSteps:rounds,candidates,team,steps,journey};
  });
  app.post('/api/hiring/positions/:id/team',async(req,reply)=>{
-  const pid=z.uuid().parse((req.params as any).id);const input=z.object({email:z.email().transform(v=>v.toLowerCase()),round:z.enum(['ASSIGNMENTS','INTERVIEW_1','INTERVIEW_2','INTERVIEW_3','HR_ROUND'])}).parse(req.body);
-  const {u,manager}=await access(req,pid);if(!manager)throw failure(403,'Only the hiring manager can assign teammates');
-  await db.transaction(async tx=>{const tid=id();await tx.query('INSERT INTO position_team_members(id,position_id,email,round,added_by) VALUES($1,$2,$3,$4,$5)',[tid,pid,input.email,input.round,u.id]);await audit(tx,req,'TEAM_MEMBER_ASSIGNED',tid,{positionId:pid,...input});});return reply.code(201).send({ok:true});
+  const pid=z.uuid().parse((req.params as any).id);
+  // A teammate is assigned to one journey step; the legacy `round` token still resolves.
+  const input=z.object({email:z.email().transform(v=>v.toLowerCase()),stepId:z.uuid().optional(),round:z.string().trim().max(40).optional()}).parse(req.body);
+  const {u,manager,steps,journey}=await access(req,pid);if(!manager)throw failure(403,'Only the hiring manager can assign teammates');
+  const legacy:Record<string,string>={ASSIGNMENTS:'ASSIGNMENT_SENT',HR_ROUND:'HR_ROUND',INTERVIEW_1:'INTERVIEW_1',INTERVIEW_2:'INTERVIEW_2',INTERVIEW_3:'INTERVIEW_3'};
+  const targetStage=input.stepId?journey.find(c=>c.stepId===input.stepId)?.stage??input.stepId:(input.round?legacy[input.round]??input.round:null);
+  const step=steps.find(s=>s.id===input.stepId)??steps.find(s=>journey.some(c=>c.stepId===s.id&&c.stage===targetStage));
+  if(!step)throw failure(409,'That step is not part of this hiring journey');
+  await db.transaction(async tx=>{const tid=id();await tx.query('INSERT INTO position_step_members(id,position_id,step_id,email,added_by) VALUES($1,$2,$3,$4,$5) ON CONFLICT(step_id,email) DO NOTHING',[tid,pid,step.id,input.email,u.id]);await audit(tx,req,'TEAM_MEMBER_ASSIGNED',tid,{positionId:pid,stepId:step.id,email:input.email});});return reply.code(201).send({ok:true,stepId:step.id});
  });
  app.post('/api/hiring/positions/:id/team/:teamId/remove',async req=>{
   const pid=z.uuid().parse((req.params as any).id),tid=z.uuid().parse((req.params as any).teamId);const {manager}=await access(req,pid);if(!manager)throw failure(403,'Only the hiring manager can remove teammates');
-  await db.transaction(async tx=>{const deleted=(await tx.query('DELETE FROM position_team_members WHERE id=$1 AND position_id=$2 RETURNING id',[tid,pid])).rows;if(!deleted.length)throw failure(404,'Team assignment not found');await audit(tx,req,'TEAM_MEMBER_REMOVED',tid,{positionId:pid});});return {ok:true};
+  await db.transaction(async tx=>{const deleted=(await tx.query('DELETE FROM position_step_members WHERE id=$1 AND position_id=$2 RETURNING id',[tid,pid])).rows;if(!deleted.length)throw failure(404,'Team assignment not found');await audit(tx,req,'TEAM_MEMBER_REMOVED',tid,{positionId:pid});});return {ok:true};
  });
  app.get('/api/hiring/applications/:id',async req=>{
   const aid=z.uuid().parse((req.params as any).id);const {a,u,manager,rounds}=await applicationAccess(req,aid);
@@ -60,12 +65,20 @@ export function hiringRoutes(app:FastifyInstance,db:DB,user:(req:any)=>Promise<a
   await db.transaction(async tx=>{const {u}=await applicationAccess(req,aid,tx);const nid=id();await tx.query('INSERT INTO application_notes(id,application_id,author_id,visibility,body) VALUES($1,$2,$3,$4,$5)',[nid,aid,u.id,input.visibility,input.body]);await audit(tx,req,'NOTE_ADDED',nid,{applicationId:aid,visibility:input.visibility});});return reply.code(201).send({ok:true});
  });
  app.post('/api/hiring/applications/:id/stage',async req=>{
-  const aid=z.uuid().parse((req.params as any).id);const input=z.object({stage:z.enum(['CLOSED',...STAGES.map(s=>s[0])]),version:z.number().int().positive(),reason:z.string().trim().min(3).max(1000)}).parse(req.body);
+  const aid=z.uuid().parse((req.params as any).id);const input=z.object({stage:z.string().trim().min(3).max(40),version:z.number().int().positive(),reason:z.string().trim().min(3).max(1000)}).parse(req.body);
   let outgoing:Parameters<Mailer['send']>[0]|null=null;
   await db.transaction(async tx=>{
-   const {a,u,manager,rounds}=await applicationAccess(req,aid,tx);
+   const {a,u,manager,rounds,steps,journey}=await applicationAccess(req,aid,tx);
    if(a.pipeline_version!==input.version)throw failure(409,'Candidate stage changed. Refresh before moving again.');
-   if(!manager){const currentIndex=STAGES.findIndex(([key])=>key===a.pipeline_stage);if(!rounds.includes(roundForStage[a.pipeline_stage])||STAGES[currentIndex+1]?.[0]!==input.stage)throw failure(403,'You can advance candidates only from your assigned round to the next stage');}
+   const column=columnFor(steps,a.pipeline_stage);
+   const target=journey.find(c=>c.stage===input.stage);
+   if(!target&&input.stage!=='CLOSED'&&input.stage!=='HIRED')throw failure(409,'That stage is not part of this position hiring journey. Edit the journey first.');
+   if((input.stage==='CLOSED'||input.stage==='HIRED')&&!manager)throw failure(403,'Only the hiring manager can hire or reject a candidate');
+   if(!manager){
+    const owns=column?rounds.includes(column.stepId):rounds.includes(steps[0]?.id);
+    const allowed=column?nextStage(steps,a.pipeline_stage)===input.stage:journey[0]?.stage===input.stage;
+    if(!owns||!allowed)throw failure(403,'You can advance candidates only through the step you are assigned to');
+   }
    if(a.pipeline_stage===input.stage)throw failure(409,'Candidate is already in that stage');
    const status=input.stage==='CLOSED'?'REJECTED':input.stage==='HIRED'?'HIRED':'IN_PIPELINE';
    const updated=await tx.query('UPDATE applications SET pipeline_stage=$1,pipeline_version=pipeline_version+1,status=$2 WHERE id=$3 AND pipeline_version=$4 RETURNING id',[input.stage,status,aid,input.version]);
@@ -73,13 +86,13 @@ export function hiringRoutes(app:FastifyInstance,db:DB,user:(req:any)=>Promise<a
    await tx.query('INSERT INTO application_stage_history(id,application_id,actor_id,from_stage,to_stage,reason) VALUES($1,$2,$3,$4,$5,$6)',[id(),aid,u.id,a.pipeline_stage,input.stage,input.reason]);
    await audit(tx,req,'PIPELINE_STAGE_CHANGED',aid,{from:a.pipeline_stage,to:input.stage,reason:input.reason});
    // Moving a candidate into the assignment stage sends the covering email with the brief attached.
-   if(input.stage==='ASSIGNMENT_SENT'){
+   if(target?.kind==='ASSIGNMENT'&&target.state==='SENT'){
     const position=(await tx.query('SELECT * FROM positions WHERE id=$1',[a.position_id])).rows[0];
-    const config=position.assignment_config?assignmentConfigSchema.parse(position.assignment_config):null;
+    const config=steps.find(s=>s.id===target.stepId)?.assignment??null;
     if(!config)throw failure(409,'Define the assignment brief for this position before moving candidates into the assignment stage');
     const dueAt=assignmentDueDate(new Date(),config.durationDays);
-    const invited=await tx.query('INSERT INTO assignment_invitations(id,application_id,position_id,sent_by,sent_to,subject,body,due_at,config_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (application_id) DO NOTHING RETURNING id',
-     [id(),aid,a.position_id,u.id,a.candidate_email,config.emailSubject,config.emailBody,dueAt,position.assignment_config_version]);
+    const invited=await tx.query('INSERT INTO assignment_invitations(id,application_id,position_id,sent_by,sent_to,subject,body,due_at,config_version,stage) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (application_id,stage) DO NOTHING RETURNING id',
+     [id(),aid,a.position_id,u.id,a.candidate_email,config.emailSubject,config.emailBody,dueAt,position.assignment_config_version,input.stage]);
     await tx.query('UPDATE applications SET assignment_due_at=$1, assignment_sent_at=COALESCE(assignment_sent_at,now()) WHERE id=$2',[dueAt,aid]);
     if(invited.rows.length){
      if(config.brief?.type==='LINK')outgoing={to:a.candidate_email,subject:config.emailSubject,body:`${config.emailBody}\n\nAssignment brief: ${config.brief.url}`};
